@@ -291,6 +291,7 @@ add_library(bc_io STATIC
   src/io/dshow_capture_input.cpp
   # C1 Task 1
   src/io/lkc/lkc.cpp
+  src/io/lkc/roster.cpp
   # C1 Task 3
   src/io/breadcall_input.cpp
 )
@@ -565,6 +566,8 @@ add_executable(bc_tests
   tests/decklink_test.cpp
   # C1 Task 1
   tests/lkc_test.cpp
+  # BreadCall room source
+  tests/breadcall_identity_test.cpp
   # C1 Task 3
   tests/breadcall_input_test.cpp
   # C1 Task 5
