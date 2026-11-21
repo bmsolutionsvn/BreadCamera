@@ -59,6 +59,20 @@ std::string str(const json& j, const char* key) {
   return j[key].get<std::string>();
 }
 
+BreadCallRoomSource roomSourceFromJson(const json& j) {
+  if (!j.is_object()) throw ShowError("breadcall room must be an object");
+  BreadCallRoomSource r;
+  r.id = str(j, "id");
+  r.room = str(j, "room");
+  if (r.id.empty() || r.room.empty()) throw ShowError("breadcall room id and room must not be empty");
+  r.name = j.value("name", std::string());
+  if (r.name.empty()) r.name = r.room;
+  r.server = j.value("server", std::string("https://call.bmsolutions.vn"));
+  r.key = secretsIn(j).value("key", std::string());
+  r.deviceId = j.value("deviceId", std::string());
+  return r;
+}
+
 // E8: Clean up became part of Enhance. A camera that only had Clean up gets Enhance at Same size,
 // keeping the on/off state; one that also had Upscale keeps Upscale's settings. The cleanup entry
 // is dropped either way. A non-object cleanup value counts as enabled: false.
@@ -157,12 +171,23 @@ CameraConfig cameraFromJson(const json& j) {
 json showToJson(const Show& s, SecretMode mode) {
   json cams = json::array();
   for (auto& c : s.cameras) cams.push_back(cameraToJson(c, mode));
+  json rooms = json::array();
+  for (auto& r : s.breadcallRooms) {
+    rooms.push_back(secretsOut(json{{"id", r.id},
+                                    {"name", r.name},
+                                    {"server", r.server},
+                                    {"room", r.room},
+                                    {"key", r.key},
+                                    {"deviceId", r.deviceId}},
+                               mode));
+  }
   return {{"schemaVersion", Show::kSchemaVersion},
           {"settings",
            {{"rate", s.settings.rate.str()},
             {"holdMs", s.settings.holdMs},
             {"slatePath", s.settings.slatePath}}},
-          {"cameras", cams}};
+          {"cameras", cams},
+          {"breadcallRooms", rooms}};
 }
 
 Show showFromJson(const json& j) {
@@ -185,6 +210,12 @@ Show showFromJson(const json& j) {
       auto cam = cameraFromJson(cj);
       if (!ids.insert(cam.id).second) throw ShowError("duplicate camera id " + cam.id);
       s.cameras.push_back(std::move(cam));
+    }
+    std::set<std::string> roomIds;
+    for (auto& rj : j.value("breadcallRooms", json::array())) {
+      auto room = roomSourceFromJson(rj);
+      if (!roomIds.insert(room.id).second) throw ShowError("duplicate breadcall room id " + room.id);
+      s.breadcallRooms.push_back(std::move(room));
     }
     return s;
   } catch (const nlohmann::json::exception& e) {

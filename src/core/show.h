@@ -45,10 +45,24 @@ struct ShowSettings {
   bool operator==(const ShowSettings&) const = default;
 };
 
+// A BreadCall room the operator added with its room ID and receiver key (spec: BreadCamera
+// access (receiver key)). One room source owns one receiver connection; its guest slots are
+// cameras with input kind "breadcall" and params {roomSource: id, slot: N}.
+struct BreadCallRoomSource {
+  std::string id;          // newId()
+  std::string name;        // shown in camera names; default = room
+  std::string server = "https://call.bmsolutions.vn";
+  std::string room;        // BreadCall room id or slug
+  std::string key;         // secret
+  std::string deviceId;    // random, stable for this source
+  bool operator==(const BreadCallRoomSource&) const = default;
+};
+
 struct Show {
   static constexpr int kSchemaVersion = 1;
   ShowSettings settings;
   std::vector<CameraConfig> cameras;
+  std::vector<BreadCallRoomSource> breadcallRooms;
   CameraConfig* findCamera(std::string_view id);
   const CameraConfig* findCamera(std::string_view id) const;
   bool operator==(const Show&) const = default;
@@ -59,7 +73,7 @@ class ShowError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-inline constexpr std::array<std::string_view, 1> kSecretKeys{"passphrase"};
+inline constexpr std::array<std::string_view, 2> kSecretKeys{"passphrase", "key"};
 
 enum class SecretMode { Encrypt, Redact, Plain };
 
