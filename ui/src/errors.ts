@@ -25,6 +25,9 @@ const HEADLINES: Record<string, string> = {
   'decklink-no-signal': 'No signal on the DeckLink input.',
   'capture-failed': 'The camera could not be opened.',
   'breadcall-no-guest': 'No guest is in this BreadCall slot yet.',
+  'breadcall-key': 'BreadCall refused the room ID or key.',
+  'breadcall-rate': 'BreadCall is limiting tries; waiting a minute.',
+  'breadcall-unreachable': 'BreadCall could not be reached.',
 };
 
 // A plain headline for the operator; the engine's own message stays underneath as the detail.

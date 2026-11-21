@@ -26,20 +26,104 @@ test('NDI cameras pick a discovered source', async () => {
   expect(add.args).toEqual({ name: 'Khách mời', input: { kind: 'ndi', params: { source: 'STUDIO (vMix - Output 1)', hx: false } } });
 });
 
-test('a BreadCall guest slot is sent as a breadcall input', async () => {
+test('a BreadCall room asks for Room ID and Key only, with the server under Advanced', () => {
   const c = client();
   render(<AddCameraDialog client={c} onClose={() => {}} />);
-  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Guest 2' } });
   fireEvent.change(screen.getByLabelText('Input type'), { target: { value: 'breadcall' } });
-  fireEvent.change(screen.getByLabelText('Room URL'), { target: { value: 'wss://livekit.example.com' } });
-  fireEvent.change(screen.getByLabelText('Token'), { target: { value: 'abc.def.ghi' } });
-  fireEvent.change(screen.getByLabelText('Slot'), { target: { value: '3' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Add camera' }));
-  const add = FakeWs.last.sent.map((s) => JSON.parse(s)).find((r) => r.cmd === 'addCamera');
-  expect(add.args).toEqual({
-    name: 'Guest 2',
-    input: { kind: 'breadcall', params: { url: 'wss://livekit.example.com', token: 'abc.def.ghi', slot: 3 } },
+  expect(screen.getByLabelText('Room ID')).toBeInTheDocument();
+  expect(screen.getByLabelText('Key')).toBeInTheDocument();
+  expect(screen.queryByLabelText('Room URL')).toBeNull();
+  expect(screen.queryByLabelText('Token')).toBeNull();
+  expect(screen.queryByLabelText('Slot')).toBeNull();
+  expect(screen.getByText('Advanced')).toBeInTheDocument();
+  expect(screen.getByLabelText('Server')).toHaveValue('https://call.bmsolutions.vn');
+});
+
+test('pasting a BreadCall link fills the room, key and server', () => {
+  const c = client();
+  render(<AddCameraDialog client={c} onClose={() => {}} />);
+  fireEvent.change(screen.getByLabelText('Input type'), { target: { value: 'breadcall' } });
+  fireEvent.change(screen.getByLabelText('Room ID'), {
+    target: { value: 'https://call.bmsolutions.vn/room/morning-x7#receiver=abcd-efgh' },
   });
+  expect(screen.getByLabelText('Room ID')).toHaveValue('morning-x7');
+  expect(screen.getByLabelText('Key')).toHaveValue('abcd-efgh');
+  expect(screen.getByLabelText('Server')).toHaveValue('https://call.bmsolutions.vn');
+});
+
+test('a BreadCall room is sent to addBreadCallRoom with the room as its default name', async () => {
+  const c = client();
+  render(<AddCameraDialog client={c} onClose={() => {}} />);
+  fireEvent.change(screen.getByLabelText('Input type'), { target: { value: 'breadcall' } });
+  fireEvent.change(screen.getByLabelText('Room ID'), { target: { value: 'morning-x7' } });
+  fireEvent.change(screen.getByLabelText('Key'), { target: { value: 'abcd-efgh' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Add camera' }));
+  const add = FakeWs.last.sent.map((s) => JSON.parse(s)).find((r) => r.cmd === 'addBreadCallRoom');
+  expect(add.args).toEqual({
+    server: 'https://call.bmsolutions.vn',
+    room: 'morning-x7',
+    key: 'abcd-efgh',
+    name: 'morning-x7',
+  });
+});
+
+test('a refused BreadCall key shows the server error inline', async () => {
+  const c = client();
+  render(<AddCameraDialog client={c} onClose={() => {}} />);
+  fireEvent.change(screen.getByLabelText('Input type'), { target: { value: 'breadcall' } });
+  fireEvent.change(screen.getByLabelText('Room ID'), { target: { value: 'morning-x7' } });
+  fireEvent.change(screen.getByLabelText('Key'), { target: { value: 'wrong-key' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Add camera' }));
+  const add = FakeWs.last.sent.map((s) => JSON.parse(s)).find((r) => r.cmd === 'addBreadCallRoom');
+  FakeWs.last.receive({
+    id: add.id,
+    ok: false,
+    error: { code: 'breadcall-key', message: 'Wrong room ID or key. Check them in BreadCall room settings.' },
+  });
+  expect(await screen.findByText(/Wrong room ID or key/)).toBeInTheDocument();
+});
+
+test('the BreadCall form says every guest appears and the return feed never does', () => {
+  const c = client();
+  render(<AddCameraDialog client={c} onClose={() => {}} />);
+  fireEvent.change(screen.getByLabelText('Input type'), { target: { value: 'breadcall' } });
+  expect(
+    screen.getByText('Every guest in the room appears as its own camera. The return feed is never imported.'),
+  ).toBeInTheDocument();
+});
+
+test('the room source list offers Change key and Remove room', async () => {
+  FakeWs.all = [];
+  const c = new EngineClient('ws://x', (u) => new FakeWs(u) as unknown as WebSocket);
+  c.connect();
+  FakeWs.last.open();
+  FakeWs.last.receive({
+    type: 'snapshot',
+    state: {},
+    show: {
+      schemaVersion: 1,
+      settings: { rate: '60/1', holdMs: 5000, slatePath: '' },
+      cameras: [],
+      breadcallRooms: [
+        { id: 'r1', name: 'Studio', server: 'https://call.bmsolutions.vn', room: 'morning-x7', key: { set: true } },
+      ],
+    },
+  });
+  render(<AddCameraDialog client={c} onClose={() => {}} />);
+  fireEvent.change(screen.getByLabelText('Input type'), { target: { value: 'breadcall' } });
+  expect(screen.getByText('Studio')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Change key' }));
+  fireEvent.change(screen.getByLabelText('New key'), { target: { value: 'new-key' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save key' }));
+  const upd = FakeWs.last.sent.map((s) => JSON.parse(s)).find((r) => r.cmd === 'updateBreadCallRoom');
+  expect(upd.args).toEqual({ id: 'r1', key: 'new-key' });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Remove room…' }));
+  expect(screen.getByText('Removes the room and its guest cameras.')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Remove room' }));
+  const rem = FakeWs.last.sent.map((s) => JSON.parse(s)).find((r) => r.cmd === 'removeBreadCallRoom');
+  expect(rem.args).toEqual({ id: 'r1' });
 });
 
 test('a built-in or USB camera is picked by device id', async () => {

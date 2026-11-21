@@ -82,6 +82,14 @@ export interface ShowJson {
   schemaVersion?: number;
   settings?: { rate: string; holdMs: number; slatePath: string };
   cameras: CameraConfig[];
+  breadcallRooms?: BreadCallRoomJson[];
+}
+export interface BreadCallRoomJson {
+  id: string;
+  name: string;
+  server: string;
+  room: string;
+  key?: { set?: boolean };  // redacted by getShow; never the plain key
 }
 export interface PatchOp {
   op: 'replace' | 'remove';
