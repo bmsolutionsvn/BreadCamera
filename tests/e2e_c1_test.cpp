@@ -36,7 +36,9 @@
 #include <thread>
 #include <vector>
 
+#include "engine/command_router.h"
 #include "gpu/device.h"
+#include "io/breadcall_hub.h"
 #include "io/breadcall_input.h"
 #include "io/input.h"
 #include "support/h264_black720.h"
@@ -359,6 +361,40 @@ bool receiversPublishNothing(const std::wstring& lkExe, const std::string& http,
   }
   return ok;
 }
+
+// Records the show the router publishes, so the acceptance can count the cameras
+// the roster created without running the whole engine.
+struct AcceptanceFx : bc::CommandRouter::Effects {
+  std::mutex m;
+  std::condition_variable cv;
+  bc::Show last;
+  void showChanged(const bc::Show& s) override {
+    std::lock_guard l(m);
+    last = s;
+    cv.notify_all();
+  }
+  void subscribePreview(const bc::ClientId&, std::vector<std::string>, bc::PreviewSize) override {}
+  void requestKeyframe(const std::string&, bc::PreviewSize) override {}
+  nlohmann::json listMonitors() override { return nlohmann::json::array(); }
+  nlohmann::json listNdiSources() override { return nlohmann::json::array(); }
+  nlohmann::json listCaptureDevices() override { return nlohmann::json::array(); }
+  nlohmann::json listDeckLinkDevices() override { return nlohmann::json::array(); }
+  nlohmann::json listAjaDevices() override { return nlohmann::json::array(); }
+  nlohmann::json findChart(const std::string&) override { return nlohmann::json::object(); }
+  nlohmann::json calibrateColor(const std::string&, const std::string&, const bc::ChartQuad&) override {
+    return nlohmann::json::object();
+  }
+  void forgetColor(const std::string&) override {}
+  void shutdown() override {}
+  bool waitCameras(size_t n, std::chrono::milliseconds t) {
+    std::unique_lock l(m);
+    return cv.wait_for(l, t, [&] { return last.cameras.size() >= n; });
+  }
+  bc::Show show() {
+    std::lock_guard l(m);
+    return last;
+  }
+};
 }  // namespace
 
 TEST_CASE("C1 acceptance: two simultaneous guests are two BreadCamera cameras"
@@ -499,5 +535,93 @@ TEST_CASE("C1 acceptance: slot 2's camera stays slot 2's across a guest change"
   MESSAGE("receiver: " << detail);
 
   in.stop();
+}
+
+TEST_CASE("C1 acceptance: a BreadCall room source imports every guest, never the return feed or a director"
+          BC_REQUIRES(bc::test::Req::LiveCall)
+          BC_REQUIRES(bc::test::Req::LiveCallGuests)) {
+  const std::string url = envVar("BC_LIVECALL_URL").value_or("");
+  const std::string http = httpUrl(url);
+  const std::wstring lkExe = std::filesystem::path(envVar("BC_LIVECALL_LK").value_or("")).wstring();
+  const std::string room = "c1acc_room_" + std::to_string(GetCurrentProcessId());
+  RoomGuard roomGuard{[&] {
+    (void)runCapture(lkExe, L"room delete --dev --url " + widen(http) + L" " + widen(room), "room_del_room.txt");
+  }};
+
+  Fixture f;
+  // Four publishers: two guests, the return feed and a director.
+  Feeder feed1, feed2, feed3, feed4;
+  REQUIRE(feed1.ok());
+  REQUIRE(feed2.ok());
+  REQUIRE(feed3.ok());
+  REQUIRE(feed4.ok());
+  Child guest1 = spawnGuest(lkExe, http, room, "guest_1", feed1.port());
+  Child guest2 = spawnGuest(lkExe, http, room, "guest_2", feed2.port());
+  Child node = spawnGuest(lkExe, http, room, "node_agent", feed3.port());
+  Child director = spawnGuest(lkExe, http, room, "director_x", feed4.port());
+  REQUIRE(guest1);
+  REQUIRE(guest2);
+  REQUIRE(node);
+  REQUIRE(director);
+
+  std::string raw;
+  for (const char* id : {"guest_1", "guest_2", "node_agent", "director_x"}) {
+    if (!waitForVideo(lkExe, http, room, id, 45s, raw)) {
+      MESSAGE(id << " never published a video track; last output:\n" << raw);
+      REQUIRE(false);
+    }
+  }
+
+  const std::string token = mintReceiverToken(lkExe, http, room, "breadcamera_room_acc");
+  REQUIRE(token.find('.') != std::string::npos);
+
+  // The room source trades its key for this local token through the injected
+  // exchange; the real receiver-access endpoint is never called.
+  bc::BreadCallRooms rooms;
+  rooms.setExchange([&](const bc::BreadCallRoomSource&) {
+    bc::AccessResult r;
+    r.grant = bc::ReceiverGrant{url, token};
+    return r;
+  });
+  AcceptanceFx fx;
+  bc::CommandRouter router(bc::Show{}, fx, &rooms);
+  auto add = router.handle("acc", nlohmann::json{{"cmd", "addBreadCallRoom"},
+                                                 {"args", {{"room", room}, {"key", "acceptance-key"}, {"name", "Acceptance"}}}}
+                                     .dump());
+  REQUIRE(add["ok"] == true);
+  REQUIRE(fx.waitCameras(2, 90s));
+  const auto show = fx.show();
+  REQUIRE(show.cameras.size() == 2);
+  for (const auto& c : show.cameras) {
+    CHECK(c.input.kind == "breadcall");
+    CHECK(c.name.rfind("Acceptance · Guest ", 0) == 0);
+  }
+
+  // One shared connection fans the guests out to their slot cameras.
+  auto& hub = rooms.hubFor(show.breadcallRooms[0]);
+  bc::BreadCallInput in1(*f.gpu, f.pool, hub, 1);
+  bc::BreadCallInput in2(*f.gpu, f.pool, hub, 2);
+  Sink s1, s2;
+  in1.start(s1);
+  in2.start(s2);
+  const bool live1 = s1.waitFor([&] { return s1.video > 0; }, 90s);
+  const bool live2 = s2.waitFor([&] { return s2.video > 0; }, 90s);
+  MESSAGE("room source: 4 publishers -> " << show.cameras.size() << " cameras; slot1 " << s1.videoCount()
+                                          << " frames / " << s1.count(bc::SignalState::Live) << " live, slot2 "
+                                          << s2.videoCount() << " frames / " << s2.count(bc::SignalState::Live)
+                                          << " live");
+  CHECK(live1);
+  CHECK(live2);
+  if (live1) CHECK(s1.layout == bc::PixelLayout::NV12);
+  if (live2) CHECK(s2.layout == bc::PixelLayout::NV12);
+
+  // BreadCamera sends nothing back.
+  std::string detail;
+  CHECK(receiversPublishNothing(lkExe, http, room, {"breadcamera_room_acc"}, detail));
+  MESSAGE("receiver: " << detail);
+
+  in1.stop();
+  in2.stop();
+  rooms.retain({});
 }
 #endif  // BC_WITH_LIVECALL
