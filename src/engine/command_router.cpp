@@ -361,14 +361,17 @@ json CommandRouter::roomCommand(const std::string& cmd, const json& args) {
     src.name = args.contains("name") ? roomText(args, "name", 80, "name") : src.room;
     src.deviceId = newId() + newId();
     // One exchange now, so a wrong key is refused where the operator typed it;
-    // the hub trades the key again on every connect and reconnect.
+    // the hub trades the key again on every connect and reconnect. A server that
+    // is merely unreachable stores the room and is retried by the hub.
     const auto check = rooms_->check(src);
-    if (!check.grant) throw CmdError(check.error->code, check.error->message);
+    if (!check.grant && check.error && (check.terminal || check.error->code == "breadcall-rate")) {
+      throw CmdError(check.error->code, check.error->message);
+    }
     {
       std::lock_guard l(m_);
       show_.breadcallRooms.push_back(src);
+      fx_.showChanged(show_);
     }
-    fx_.showChanged(show());
     rooms_->retain(show().breadcallRooms);
     return {{"id", src.id}};
   }
@@ -391,7 +394,9 @@ json CommandRouter::roomCommand(const std::string& cmd, const json& args) {
     if (args.contains("room")) next.room = roomText(args, "room", 200, "room");
     if (next.key != before.key || next.server != before.server || next.room != before.room) {
       const auto check = rooms_->check(next);
-      if (!check.grant) throw CmdError(check.error->code, check.error->message);
+      if (!check.grant && check.error && (check.terminal || check.error->code == "breadcall-rate")) {
+        throw CmdError(check.error->code, check.error->message);
+      }
     }
     {
       std::lock_guard l(m_);
@@ -400,8 +405,8 @@ json CommandRouter::roomCommand(const std::string& cmd, const json& args) {
           r = next;
           break;
         }
+      fx_.showChanged(show_);
     }
-    fx_.showChanged(show());
     rooms_->retain(show().breadcallRooms);
     return json::object();
   }
@@ -417,8 +422,8 @@ json CommandRouter::roomCommand(const std::string& cmd, const json& args) {
     std::erase_if(show_.cameras, [&](const CameraConfig& c) {
       return c.input.kind == "breadcall" && c.input.params.value("roomSource", std::string()) == id;
     });
+    fx_.showChanged(show_);
   }
-  fx_.showChanged(show());
   rooms_->retain(show().breadcallRooms);
   return json::object();
 }
@@ -450,8 +455,10 @@ void CommandRouter::breadCallRoster(const std::string& roomSourceId, std::vector
       show_.cameras.push_back(std::move(c));
       changed = true;
     }
+    // Apply under the show lock so a concurrent control command cannot publish a
+    // newer show and have this (older) one overwrite it afterwards.
+    if (changed) fx_.showChanged(show_);
   }
-  if (changed) fx_.showChanged(show());
 }
 
 json CommandRouter::dispatch(const ClientId& client, const std::string& cmd, const json& args) {

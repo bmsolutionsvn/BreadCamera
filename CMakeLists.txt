@@ -292,6 +292,7 @@ add_library(bc_io STATIC
   # C1 Task 1
   src/io/lkc/lkc.cpp
   src/io/lkc/roster.cpp
+  src/io/lkc/h264_depacketizer.cpp
   # C1 Task 3
   src/io/breadcall_input.cpp
   # BreadCall room source
@@ -571,6 +572,7 @@ add_executable(bc_tests
   tests/decklink_test.cpp
   # C1 Task 1
   tests/lkc_test.cpp
+  tests/h264_depacketizer_test.cpp
   # BreadCall room source
   tests/breadcall_identity_test.cpp
   tests/breadcall_access_test.cpp

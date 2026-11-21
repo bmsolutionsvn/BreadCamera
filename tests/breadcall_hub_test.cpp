@@ -89,6 +89,26 @@ TEST_CASE("BreadCallHub: a roster change reaches the sink and every attached slo
   hub.stop();
 }
 
+TEST_CASE("BreadCallHub: the roster sink may detach a slot") {
+  // A detach must never wait for a slot the roster hop itself marked busy: the
+  // router removes a camera from inside this sink (Engine::apply -> ~BreadCallInput).
+  FakeRooms f;
+  bc::BreadCallHub hub(source(), f.exchange(), f.factory(), f.stopAfterFirstWait());
+  RecordingSlot slot;
+  std::atomic<bool> done{false};
+  hub.attach(1, &slot);
+  hub.onRoster([&](std::vector<int>) {
+    hub.detach(1, &slot);
+    done = true;
+  });
+  hub.start();
+  REQUIRE(f.room->waitReady(3000ms));
+  f.room->pushParticipants({"guest_1"});
+  for (int i = 0; i < 100 && !done.load(); ++i) std::this_thread::sleep_for(20ms);
+  CHECK(done.load());
+  hub.stop();
+}
+
 TEST_CASE("BreadCallHub: a 401 is terminal and no second exchange happens until the key changes") {
   FakeRooms f;
   bc::AccessResult wrong;

@@ -601,6 +601,24 @@ TEST_CASE("CommandRouter: addBreadCallRoom with a wrong key stores nothing") {
   CHECK(fx.cameraCount() == 0);
 }
 
+TEST_CASE("CommandRouter: addBreadCallRoom stores a room when BreadCall is unreachable") {
+  // Unreachable is retryable (the hub keeps trying with its backoff); only a
+  // wrong key or the rate limit refuses the add.
+  bc::test::FakeRooms fr;
+  bc::AccessResult down;
+  down.error = bc::ErrorInfo{"breadcall-unreachable", "BreadCall could not be reached"};
+  fr.nextResult = down;
+  bc::BreadCallRooms rooms;
+  rooms.setExchange(fr.exchange());
+  rooms.setClientFactory(fr.factory());
+  rooms.setWait(fr.stopAfterFirstWait());
+  RoomFx fx;
+  bc::CommandRouter r({}, fx, &rooms);
+  auto res = call(r, {{"cmd", "addBreadCallRoom"}, {"args", kRoom}});
+  CHECK(res["ok"] == true);
+  CHECK(r.show().breadcallRooms.size() == 1);
+}
+
 TEST_CASE("CommandRouter: SDI and virtual camera outputs ignore a size but refuse half rate") {
   FakeFx fx;
   bc::CommandRouter r({}, fx);

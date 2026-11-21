@@ -207,17 +207,12 @@ std::unique_ptr<Output> DefaultAdapterFactory::makeOutput(const OutputConfig& cf
   throw std::invalid_argument("unknown output kind '" + cfg.kind + "'");
 }
 
-void DefaultAdapterFactory::syncBreadCallRooms(const std::vector<BreadCallRoomSource>& rooms, bool prune) {
+void DefaultAdapterFactory::syncBreadCallRooms(const std::vector<BreadCallRoomSource>& rooms) {
 #if BC_WITH_LIVECALL
   if (!rooms_) return;
-  if (prune) {
-    rooms_->retain(rooms);
-  } else {
-    for (const auto& room : rooms) rooms_->hubFor(room);
-  }
+  for (const auto& room : rooms) rooms_->hubFor(room);
 #else
   (void)rooms;
-  (void)prune;
 #endif
 }
 }  // namespace bc

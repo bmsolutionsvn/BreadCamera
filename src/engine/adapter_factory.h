@@ -19,12 +19,10 @@ class AdapterFactory {
   // with every makeOutput call; it is not a show-wide rate.
   virtual std::unique_ptr<Input> makeInput(const InputConfig& cfg) = 0;
   virtual std::unique_ptr<Output> makeOutput(const OutputConfig& cfg, const CameraConfig& cam, Rate videoRate) = 0;
-  // The show's BreadCall rooms. `prune` drops rooms the show no longer holds; it
-  // must only run once their cameras are torn down (end of Engine::apply).
-  virtual void syncBreadCallRooms(const std::vector<BreadCallRoomSource>& rooms, bool prune) {
-    (void)rooms;
-    (void)prune;
-  }
+  // The show's BreadCall rooms: adds or updates a hub for each, so a loaded show
+  // watches its rooms before any slot camera exists. Removal is the router's
+  // job (after it has removed the room's cameras).
+  virtual void syncBreadCallRooms(const std::vector<BreadCallRoomSource>& rooms) { (void)rooms; }
 };
 
 class DefaultAdapterFactory final : public AdapterFactory {
@@ -33,7 +31,7 @@ class DefaultAdapterFactory final : public AdapterFactory {
       : gpu_(gpu), pool_(pool), rooms_(rooms) {}
   std::unique_ptr<Input> makeInput(const InputConfig& cfg) override;
   std::unique_ptr<Output> makeOutput(const OutputConfig& cfg, const CameraConfig& cam, Rate videoRate) override;
-  void syncBreadCallRooms(const std::vector<BreadCallRoomSource>& rooms, bool prune) override;
+  void syncBreadCallRooms(const std::vector<BreadCallRoomSource>& rooms) override;
 
  private:
   GpuDevice& gpu_;

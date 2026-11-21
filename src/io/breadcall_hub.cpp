@@ -177,15 +177,17 @@ struct BreadCallHub::Impl {
     std::sort(slotsNow.begin(), slotsNow.end());
 
     std::function<void(std::vector<int>)> sink;
-    std::vector<std::pair<int, SlotListener*>> taken;
     {
       std::lock_guard l(m);
       rosterSlots = slotsNow;
       haveRoster = true;
       sink = rosterSink;
     }
-    taken = takeSlots();
-    if (sink) sink(slotsNow);  // the router hop, never with the hub lock held
+    // The router hop runs before any slot is marked busy: showChanged can tear a
+    // slot's input down (detach waits for inflight), and a detach must never
+    // wait for a router lock this worker is holding.
+    if (sink) sink(slotsNow);
+    auto taken = takeSlots();
     for (auto& [slot, listener] : taken) {
       listener->onRoster(std::find(slotsNow.begin(), slotsNow.end(), slot) != slotsNow.end());
     }

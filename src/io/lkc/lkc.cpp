@@ -1,5 +1,6 @@
 #include "io/lkc/lkc.h"
 
+#include "io/lkc/h264_depacketizer.h"
 #include "io/lkc/roster.h"
 
 #include <algorithm>
@@ -498,7 +499,7 @@ struct Client::Impl {
   std::map<std::string, MediaSection> midMedia_;
   std::map<std::string, std::string> midIdentity_;
   std::map<std::string, std::string> trackIdentity_;  // TrackInfo.sid -> participant
-  std::vector<uint8_t> fu_;
+  H264Depacketizer h264_;
   int pingIntervalMs_ = 5000;
   bool joined_ = false;
   std::chrono::steady_clock::time_point nextPing_;
@@ -821,7 +822,7 @@ struct Client::Impl {
       return;
     }
     if (sec.kind != "video" || sec.h264.count(pt) == 0) return;
-    depacketizeH264(p + off, bytes.size() - off, rtpTs, identity);
+    depacketizeH264(mid, p + off, bytes.size() - off, rtpTs, identity);
   }
 
   void deliverVideo(std::vector<uint8_t> annexB, uint32_t rtpTs, std::string identity) {
@@ -838,41 +839,10 @@ struct Client::Impl {
     if (cb) cb(std::move(s));
   }
 
-  void depacketizeH264(const uint8_t* pay, size_t len, uint32_t rtpTs, const std::string& identity) {
-    if (len < 1) return;
-    const int nal = pay[0] & 0x1f;
-    if (nal >= 1 && nal <= 23) {  // single NAL unit
-      std::vector<uint8_t> au{0, 0, 0, 1};
-      au.insert(au.end(), pay, pay + len);
-      deliverVideo(std::move(au), rtpTs, identity);
-    } else if (nal == 24) {  // STAP-A
-      std::vector<uint8_t> au;
-      size_t i = 1;
-      while (i + 2 <= len) {
-        const size_t nalLen = (pay[i] << 8) | pay[i + 1];
-        i += 2;
-        if (i + nalLen > len) break;
-        au.insert(au.end(), {0, 0, 0, 1});
-        au.insert(au.end(), pay + i, pay + i + nalLen);
-        i += nalLen;
-      }
-      if (!au.empty()) deliverVideo(std::move(au), rtpTs, identity);
-    } else if (nal == 28) {  // FU-A
-      if (len < 2) return;
-      const bool start = pay[1] & 0x80;
-      const bool end = pay[1] & 0x40;
-      const uint8_t type = pay[1] & 0x1f;
-      if (start) {
-        fu_ = {0, 0, 0, 1};
-        fu_.push_back(static_cast<uint8_t>((pay[0] & 0xe0) | type));
-      }
-      fu_.insert(fu_.end(), pay + 2, pay + len);
-      if (end && !fu_.empty()) {
-        std::vector<uint8_t> au = std::move(fu_);
-        fu_.clear();
-        deliverVideo(std::move(au), rtpTs, identity);
-      }
-    }
+  void depacketizeH264(const std::string& mid, const uint8_t* pay, size_t len, uint32_t rtpTs,
+                       const std::string& identity) {
+    auto au = h264_.feed(mid, pay, len);
+    if (!au.empty()) deliverVideo(std::move(au), rtpTs, identity);
   }
 
   void teardown() {

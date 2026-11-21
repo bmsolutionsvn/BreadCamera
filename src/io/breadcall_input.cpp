@@ -119,7 +119,10 @@ void BreadCallInput::stop() {
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
-  if (hub_) hub_->detach(slot_, this);
+  if (hub_) {
+    hub_->detach(slot_, this);
+    hub_ = nullptr;  // a second stop (the destructor) must not touch a dropped hub
+  }
 }
 
 void BreadCallInput::onVideo(lkc::VideoSample sample) {

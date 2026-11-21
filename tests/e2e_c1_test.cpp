@@ -599,29 +599,31 @@ TEST_CASE("C1 acceptance: a BreadCall room source imports every guest, never the
 
   // One shared connection fans the guests out to their slot cameras.
   auto& hub = rooms.hubFor(show.breadcallRooms[0]);
-  bc::BreadCallInput in1(*f.gpu, f.pool, hub, 1);
-  bc::BreadCallInput in2(*f.gpu, f.pool, hub, 2);
-  Sink s1, s2;
-  in1.start(s1);
-  in2.start(s2);
-  const bool live1 = s1.waitFor([&] { return s1.video > 0; }, 90s);
-  const bool live2 = s2.waitFor([&] { return s2.video > 0; }, 90s);
-  MESSAGE("room source: 4 publishers -> " << show.cameras.size() << " cameras; slot1 " << s1.videoCount()
-                                          << " frames / " << s1.count(bc::SignalState::Live) << " live, slot2 "
-                                          << s2.videoCount() << " frames / " << s2.count(bc::SignalState::Live)
-                                          << " live");
-  CHECK(live1);
-  CHECK(live2);
-  if (live1) CHECK(s1.layout == bc::PixelLayout::NV12);
-  if (live2) CHECK(s2.layout == bc::PixelLayout::NV12);
+  {
+    bc::BreadCallInput in1(*f.gpu, f.pool, hub, 1);
+    bc::BreadCallInput in2(*f.gpu, f.pool, hub, 2);
+    Sink s1, s2;
+    in1.start(s1);
+    in2.start(s2);
+    const bool live1 = s1.waitFor([&] { return s1.video > 0; }, 90s);
+    const bool live2 = s2.waitFor([&] { return s2.video > 0; }, 90s);
+    MESSAGE("room source: 4 publishers -> " << show.cameras.size() << " cameras; slot1 " << s1.videoCount()
+                                            << " frames / " << s1.count(bc::SignalState::Live) << " live, slot2 "
+                                            << s2.videoCount() << " frames / " << s2.count(bc::SignalState::Live)
+                                            << " live");
+    CHECK(live1);
+    CHECK(live2);
+    if (live1) CHECK(s1.layout == bc::PixelLayout::NV12);
+    if (live2) CHECK(s2.layout == bc::PixelLayout::NV12);
 
-  // BreadCamera sends nothing back.
-  std::string detail;
-  CHECK(receiversPublishNothing(lkExe, http, room, {"breadcamera_room_acc"}, detail));
-  MESSAGE("receiver: " << detail);
+    // BreadCamera sends nothing back.
+    std::string detail;
+    CHECK(receiversPublishNothing(lkExe, http, room, {"breadcamera_room_acc"}, detail));
+    MESSAGE("receiver: " << detail);
 
-  in1.stop();
-  in2.stop();
-  rooms.retain({});
+    in1.stop();
+    in2.stop();
+  }
+  rooms.retain({});  // the inputs are gone, so the room's connection can close
 }
 #endif  // BC_WITH_LIVECALL
