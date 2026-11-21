@@ -296,6 +296,7 @@ add_library(bc_io STATIC
   src/io/breadcall_input.cpp
   # BreadCall room source
   src/io/breadcall_access.cpp
+  src/io/breadcall_hub.cpp
 )
 target_include_directories(bc_io PUBLIC src ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(bc_io PUBLIC ${FFMPEG_LIBRARY_DIRS})
@@ -573,6 +574,7 @@ add_executable(bc_tests
   # BreadCall room source
   tests/breadcall_identity_test.cpp
   tests/breadcall_access_test.cpp
+  tests/breadcall_hub_test.cpp
   # C1 Task 3
   tests/breadcall_input_test.cpp
   # C1 Task 5

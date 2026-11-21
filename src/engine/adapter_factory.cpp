@@ -30,6 +30,7 @@
 #include "io/vcam_output.h"
 #endif
 #if BC_WITH_LIVECALL
+#include "io/breadcall_hub.h"
 #include "io/breadcall_input.h"
 #endif
 
@@ -97,6 +98,24 @@ std::unique_ptr<Input> DefaultAdapterFactory::makeInput(const InputConfig& cfg) 
 #endif
   }
   if (cfg.kind == "breadcall") {
+    // A room-source slot: one camera of a room the show already holds. The hub
+    // is shared by every slot of that room.
+    if (cfg.params.contains("roomSource")) {
+      if (!cfg.params["roomSource"].is_string())
+        throw std::invalid_argument("BreadCall room source must be text");
+      if (!cfg.params.contains("slot") || !cfg.params["slot"].is_number_integer())
+        throw std::invalid_argument("BreadCall slot is required (a whole number)");
+#if BC_WITH_LIVECALL
+      if (!rooms_) throw std::invalid_argument("BreadCall rooms are not available in this build");
+      const auto id = cfg.params["roomSource"].get<std::string>();
+      const auto src = rooms_->find(id);
+      if (!src) throw std::invalid_argument("BreadCall room " + id + " is not in the show");
+      return std::make_unique<BreadCallInput>(gpu_, pool_, rooms_->hubFor(*src), cfg.params.at("slot").get<int>());
+#else
+      throw std::invalid_argument("BreadCall support is not built in this build");
+#endif
+    }
+    // Legacy: a url + token + slot camera, kept working for existing show files.
     // showFromJson does not run validateInput, so a hand-edited show file must be guarded
     // here too (same rule as NDI above): non-string url or token is refused.
     if (!cfg.params.contains("url") || !cfg.params["url"].is_string())
@@ -186,5 +205,19 @@ std::unique_ptr<Output> DefaultAdapterFactory::makeOutput(const OutputConfig& cf
 #endif
   }
   throw std::invalid_argument("unknown output kind '" + cfg.kind + "'");
+}
+
+void DefaultAdapterFactory::syncBreadCallRooms(const std::vector<BreadCallRoomSource>& rooms, bool prune) {
+#if BC_WITH_LIVECALL
+  if (!rooms_) return;
+  if (prune) {
+    rooms_->retain(rooms);
+  } else {
+    for (const auto& room : rooms) rooms_->hubFor(room);
+  }
+#else
+  (void)rooms;
+  (void)prune;
+#endif
 }
 }  // namespace bc

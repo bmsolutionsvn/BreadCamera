@@ -54,6 +54,9 @@ void Engine::loadSlate() {
 }
 
 void Engine::apply(const Show& show) {
+  // Watch every room the show holds (a loaded show's rooms need their hubs even
+  // if no slot camera is built yet: the roster is what creates the cameras).
+  factory_.syncBreadCallRooms(show.breadcallRooms, false);
   std::vector<std::unique_ptr<Camera>> removed;
   {
     std::lock_guard l(mutex_);
@@ -98,6 +101,8 @@ void Engine::apply(const Show& show) {
   wake_.store(true);
   wakeCv_.notify_all();
   removed.clear();  // joins adapter threads outside the lock
+  // Drop the rooms the show no longer holds; their inputs are gone by now.
+  factory_.syncBreadCallRooms(show.breadcallRooms, true);
 }
 
 void Engine::start() {

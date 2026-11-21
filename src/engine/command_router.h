@@ -13,6 +13,7 @@
 
 namespace bc {
 using ClientId = std::string;
+class BreadCallRooms;
 
 // Throw std::invalid_argument with a user-readable message (spec §6.1, trust boundary).
 void validateInput(const InputConfig& in);
@@ -53,14 +54,20 @@ class CommandRouter {
     virtual void shutdown() = 0;
   };
 
-  CommandRouter(Show initial, Effects& fx) : show_(std::move(initial)), fx_(fx) {}
+  CommandRouter(Show initial, Effects& fx, BreadCallRooms* rooms = nullptr);
   nlohmann::json handle(const ClientId& client, std::string_view text);
   Show show() const;
+  // A room source's present guest slots: add one camera per slot the first time
+  // it is seen, keeping the camera when the slot empties. Called from the room's
+  // worker (never the lkc worker), so it takes the show lock itself.
+  void breadCallRoster(const std::string& roomSourceId, std::vector<int> slots);
 
  private:
   nlohmann::json dispatch(const ClientId& client, const std::string& cmd, const nlohmann::json& args);
+  nlohmann::json roomCommand(const std::string& cmd, const nlohmann::json& args);
   mutable std::mutex m_;
   Show show_;
   Effects& fx_;
+  BreadCallRooms* rooms_;
 };
 }  // namespace bc

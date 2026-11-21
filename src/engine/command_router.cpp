@@ -9,6 +9,7 @@
 #include "core/chart.h"
 #include "core/stage_params.h"
 #include "core/utf8.h"
+#include "io/breadcall_hub.h"
 #include "io/srt_params.h"
 
 namespace bc {
@@ -39,6 +40,32 @@ std::string name(const json& args) {
   auto n = str(args, "name");
   if (n.empty() || utf8Length(n) > 80) throw CmdError("invalid", "name must be 1 to 80 characters");
   return n;
+}
+
+// BreadCall room source fields (spec: BreadCamera access (receiver key)).
+std::string roomText(const json& args, const char* key, size_t maxLen, const char* what) {
+  auto s = str(args, key);
+  if (s.empty() || utf8Length(s) > maxLen)
+    throw CmdError("invalid", std::string(what) + " must be 1 to " + std::to_string(maxLen) + " characters");
+  return s;
+}
+std::string roomKey(const json& args) {
+  auto k = str(args, "key");
+  if (k.size() < 1 || k.size() > 64) throw CmdError("invalid", "key must be 1 to 64 characters");
+  return k;
+}
+std::string roomServer(const json& args) {
+  auto s = str(args, "server");
+  if (s.size() < 1 || s.size() > 512 || (s.rfind("https://", 0) != 0 && s.rfind("http://", 0) != 0))
+    throw CmdError("invalid", "server must start with https:// or http://");
+  return s;
+}
+void checkRoomSourceExists(const Show& show, const InputConfig& in) {
+  if (in.kind != "breadcall" || !in.params.contains("roomSource")) return;
+  const auto id = in.params["roomSource"].get<std::string>();
+  for (const auto& r : show.breadcallRooms)
+    if (r.id == id) return;
+  throw CmdError("invalid", "BreadCall room " + id + " is not in the show");
 }
 
 ChartQuad quadFrom(const json& args) {
@@ -202,6 +229,12 @@ void validateInput(const InputConfig& in) {
   if (in.kind == "breadcall") {
     // C1: one camera per enabled guest slot. Validation is compile-independent, so it holds
     // whether or not BC_WITH_LIVECALL built the input (the factory reports the missing build).
+    if (in.params.contains("roomSource")) {
+      // A slot of a room source: the connection and the key are the room's.
+      strParam(in.params, "roomSource", 1, 64, "BreadCall room source");
+      intParam(in.params, "slot", 1, 8, "BreadCall slot");
+      return;
+    }
     strParam(in.params, "url", 1, 512, "BreadCall room URL");
     strParam(in.params, "token", 1, 2048, "BreadCall token");
     intParam(in.params, "slot", 1, 8, "BreadCall slot");
@@ -281,6 +314,15 @@ Show CommandRouter::show() const {
   return show_;
 }
 
+CommandRouter::CommandRouter(Show initial, Effects& fx, BreadCallRooms* rooms)
+    : show_(std::move(initial)), fx_(fx), rooms_(rooms) {
+  // The room's roster is what creates its cameras; it arrives on the room's worker.
+  if (rooms_) {
+    rooms_->setRosterSink(
+        [this](const std::string& id, std::vector<int> slots) { breadCallRoster(id, std::move(slots)); });
+  }
+}
+
 json CommandRouter::handle(const ClientId& client, std::string_view text) {
   json id = nullptr;
   try {
@@ -305,6 +347,111 @@ json CommandRouter::handle(const ClientId& client, std::string_view text) {
   } catch (const std::exception& e) {
     return {{"id", id}, {"ok", false}, {"error", {{"code", "invalid"}, {"message", e.what()}}}};
   }
+}
+
+json CommandRouter::roomCommand(const std::string& cmd, const json& args) {
+  if (!rooms_) throw CmdError("invalid", "BreadCall rooms are not available in this build");
+
+  if (cmd == "addBreadCallRoom") {
+    BreadCallRoomSource src;
+    src.id = newId();
+    src.room = roomText(args, "room", 200, "room");
+    src.key = roomKey(args);
+    src.server = args.contains("server") ? roomServer(args) : std::string("https://call.bmsolutions.vn");
+    src.name = args.contains("name") ? roomText(args, "name", 80, "name") : src.room;
+    src.deviceId = newId() + newId();
+    // One exchange now, so a wrong key is refused where the operator typed it;
+    // the hub trades the key again on every connect and reconnect.
+    const auto check = rooms_->check(src);
+    if (!check.grant) throw CmdError(check.error->code, check.error->message);
+    {
+      std::lock_guard l(m_);
+      show_.breadcallRooms.push_back(src);
+    }
+    fx_.showChanged(show());
+    rooms_->retain(show().breadcallRooms);
+    return {{"id", src.id}};
+  }
+
+  if (cmd == "updateBreadCallRoom") {
+    const auto id = str(args, "id");
+    BreadCallRoomSource before;
+    {
+      std::lock_guard l(m_);
+      const BreadCallRoomSource* found = nullptr;
+      for (const auto& r : show_.breadcallRooms)
+        if (r.id == id) found = &r;
+      if (!found) throw CmdError("not-found", "no BreadCall room " + id);
+      before = *found;
+    }
+    BreadCallRoomSource next = before;
+    if (args.contains("key")) next.key = roomKey(args);
+    if (args.contains("name")) next.name = roomText(args, "name", 80, "name");
+    if (args.contains("server")) next.server = roomServer(args);
+    if (args.contains("room")) next.room = roomText(args, "room", 200, "room");
+    if (next.key != before.key || next.server != before.server || next.room != before.room) {
+      const auto check = rooms_->check(next);
+      if (!check.grant) throw CmdError(check.error->code, check.error->message);
+    }
+    {
+      std::lock_guard l(m_);
+      for (auto& r : show_.breadcallRooms)
+        if (r.id == id) {
+          r = next;
+          break;
+        }
+    }
+    fx_.showChanged(show());
+    rooms_->retain(show().breadcallRooms);
+    return json::object();
+  }
+
+  // removeBreadCallRoom: the room source and every camera it imported.
+  const auto id = str(args, "id");
+  {
+    std::lock_guard l(m_);
+    auto& rooms = show_.breadcallRooms;
+    auto it = std::find_if(rooms.begin(), rooms.end(), [&](const BreadCallRoomSource& r) { return r.id == id; });
+    if (it == rooms.end()) throw CmdError("not-found", "no BreadCall room " + id);
+    rooms.erase(it);
+    std::erase_if(show_.cameras, [&](const CameraConfig& c) {
+      return c.input.kind == "breadcall" && c.input.params.value("roomSource", std::string()) == id;
+    });
+  }
+  fx_.showChanged(show());
+  rooms_->retain(show().breadcallRooms);
+  return json::object();
+}
+
+void CommandRouter::breadCallRoster(const std::string& roomSourceId, std::vector<int> slots) {
+  bool changed = false;
+  {
+    std::lock_guard l(m_);
+    const BreadCallRoomSource* src = nullptr;
+    for (const auto& r : show_.breadcallRooms)
+      if (r.id == roomSourceId) src = &r;
+    if (!src) return;  // the room was removed while this roster was in flight
+    for (int slot : slots) {
+      if (slot < 1 || slot > 8) continue;
+      bool exists = false;
+      for (const auto& c : show_.cameras) {
+        if (c.input.kind == "breadcall" && c.input.params.value("roomSource", std::string()) == roomSourceId &&
+            c.input.params.value("slot", 0) == slot) {
+          exists = true;
+          break;
+        }
+      }
+      if (exists) continue;
+      CameraConfig c;
+      c.id = newId();
+      c.name = src->name + " · Guest " + std::to_string(slot);
+      c.input.kind = "breadcall";
+      c.input.params = json{{"roomSource", roomSourceId}, {"slot", slot}};
+      show_.cameras.push_back(std::move(c));
+      changed = true;
+    }
+  }
+  if (changed) fx_.showChanged(show());
 }
 
 json CommandRouter::dispatch(const ClientId& client, const std::string& cmd, const json& args) {
@@ -394,6 +541,10 @@ json CommandRouter::dispatch(const ClientId& client, const std::string& cmd, con
             {"reference", res.value("reference", false)}};
   }
 
+  if (cmd == "addBreadCallRoom" || cmd == "updateBreadCallRoom" || cmd == "removeBreadCallRoom") {
+    return roomCommand(cmd, args);
+  }
+
   std::lock_guard l(m_);
   if (cmd == "getShow") return showToJson(show_, SecretMode::Redact);
 
@@ -410,6 +561,7 @@ json CommandRouter::dispatch(const ClientId& client, const std::string& cmd, con
     c.name = name(args);
     c.input = inputFrom(obj(args, "input"));
     checkDeviceFree(next, c.input, c.id);
+    checkRoomSourceExists(next, c.input);
     next.cameras.push_back(c);
     result = {{"id", c.id}};
   } else if (cmd == "updateCamera") {
@@ -418,6 +570,7 @@ json CommandRouter::dispatch(const ClientId& client, const std::string& cmd, con
     if (args.contains("input")) {
       c.input = inputFrom(obj(args, "input"), c.input.params);
       checkDeviceFree(next, c.input, c.id);  // only a (re)set can clash; a rename never does
+      checkRoomSourceExists(next, c.input);
     }
   } else if (cmd == "removeCamera") {
     const auto camId = str(args, "id");

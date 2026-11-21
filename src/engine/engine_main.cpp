@@ -31,6 +31,7 @@
 #include "gpu/rtx_video.h"
 #include "gpu/upscaler.h"
 #include "io/aja.h"
+#include "io/breadcall_hub.h"
 #include "io/decklink.h"
 #include "io/mf_capture_input.h"
 #include "io/monitors.h"
@@ -121,7 +122,8 @@ int wmain(int argc, wchar_t** argv) {
   }
 #endif
   bc::StateStore state;
-  bc::DefaultAdapterFactory factory(*gpu, pool);
+  bc::BreadCallRooms breadCallRooms;
+  bc::DefaultAdapterFactory factory(*gpu, pool, &breadCallRooms);
   bc::ShowStore store(showDir);
   auto loaded = store.load();
   state.set("/engine/gpu", gpu->info().adapterName);
@@ -254,7 +256,7 @@ int wmain(int argc, wchar_t** argv) {
     void forgetColor(const std::string& id) override { calib.forget(id); }
     void shutdown() override { g_quit = true; }
   } fx(engine, store, server, hub, previews, surfaces, calib);
-  bc::CommandRouter router(loaded.show, fx);
+  bc::CommandRouter router(loaded.show, fx, &breadCallRooms);
 
   server.setHandlers({
       [&](const bc::ClientId& id) {
@@ -299,6 +301,9 @@ int wmain(int argc, wchar_t** argv) {
   }
   engine.stop();
   server.stop();
+  // No router is left to hear a roster; stop the room workers before it destructs.
+  breadCallRooms.setRosterSink({});
+  breadCallRooms.retain({});
   store.flush();
   std::error_code ec;
   std::filesystem::remove(discovery, ec);
