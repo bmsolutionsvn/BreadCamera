@@ -294,12 +294,16 @@ add_library(bc_io STATIC
   src/io/lkc/roster.cpp
   # C1 Task 3
   src/io/breadcall_input.cpp
+  # BreadCall room source
+  src/io/breadcall_access.cpp
 )
 target_include_directories(bc_io PUBLIC src ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(bc_io PUBLIC ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(bc_io PUBLIC bc_gpu ${FFMPEG_LIBRARIES} srt)
 target_link_libraries(bc_io PUBLIC user32)
 target_link_libraries(bc_io PUBLIC mf mfplat mfreadwrite mfuuid ole32)
+# BreadCall room source: the receiver-access POST.
+target_link_libraries(bc_io PUBLIC winhttp)
 
 # C1 Task 1 — the shared LiveKit client. When libdatachannel is absent the
 # client still compiles (BC_WITH_LIVECALL=0) and reports `lkc-unavailable`.
@@ -568,6 +572,7 @@ add_executable(bc_tests
   tests/lkc_test.cpp
   # BreadCall room source
   tests/breadcall_identity_test.cpp
+  tests/breadcall_access_test.cpp
   # C1 Task 3
   tests/breadcall_input_test.cpp
   # C1 Task 5
