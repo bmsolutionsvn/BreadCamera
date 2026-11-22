@@ -105,6 +105,31 @@ TEST_CASE("Show: Clean up and Upscale together load as the Upscale settings") {
         bc::normalizeStageParams("upscale", {{"enabled", false}, {"target", "720"}}));
 }
 
+TEST_CASE("Show: BreadCall room sources round-trip and their key is a secret") {
+  bc::Show s;
+  bc::BreadCallRoomSource r;
+  r.id = "room1234";
+  r.name = "Studio";
+  r.room = "morning-x7";
+  r.key = "abcd-efgh";
+  r.deviceId = "device01";
+  s.breadcallRooms.push_back(r);
+
+  auto enc = bc::showToJson(s, bc::SecretMode::Encrypt);
+  CHECK(enc["breadcallRooms"][0]["key"].contains("$dpapi"));
+  CHECK(enc.dump().find("abcd-efgh") == std::string::npos);
+  CHECK(bc::showFromJson(enc) == s);
+
+  auto red = bc::showToJson(s, bc::SecretMode::Redact);
+  CHECK(red["breadcallRooms"][0]["key"] == nlohmann::json{{"set", true}});
+  CHECK(red.dump().find("abcd-efgh") == std::string::npos);
+}
+
+TEST_CASE("Show: an old show file without breadcallRooms loads with none") {
+  auto j = nlohmann::json::parse(R"({"schemaVersion":1,"cameras":[]})");
+  CHECK(bc::showFromJson(j).breadcallRooms.empty());
+}
+
 TEST_CASE("Show: newId gives 8 lowercase hex chars and differs") {
   auto a = bc::newId(), b = bc::newId();
   CHECK(a.size() == 8);

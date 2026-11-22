@@ -16,6 +16,9 @@ const ENGINE_CODES = [
   'aja-failed',
   'capture-failed',
   'breadcall-no-guest',
+  'breadcall-key',
+  'breadcall-rate',
+  'breadcall-unreachable',
   // src/io/*_output.h (errorCode()) and src/engine/camera.cpp
   'output-failed',
   'srt-out-failed',

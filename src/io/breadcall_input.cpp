@@ -86,6 +86,14 @@ BreadCallInput::BreadCallInput(GpuDevice& gpu, TexturePool& pool, std::string ur
   packet_ = av_packet_alloc();
 }
 
+BreadCallInput::BreadCallInput(GpuDevice& gpu, TexturePool& pool, BreadCallHub& hub, int slot)
+    : gpu_(gpu), pool_(pool), hub_(&hub), slot_(slot) {
+  static std::once_flag once;
+  std::call_once(once, [] { av_log_set_level(AV_LOG_ERROR); });
+  frame_ = av_frame_alloc();
+  packet_ = av_packet_alloc();
+}
+
 BreadCallInput::~BreadCallInput() {
   stop();
   dec_.reset();
@@ -98,6 +106,7 @@ BreadCallInput::~BreadCallInput() {
 void BreadCallInput::start(InputSink& sink) {
   sink_ = &sink;
   stopping_ = false;
+  if (hub_) hub_->attach(slot_, this);
   // Every callback (state included) runs on this worker, never on start()'s
   // caller thread, matching InputSink's "called from the input's own thread".
   thread_ = std::thread([this] { run(); });
@@ -110,6 +119,43 @@ void BreadCallInput::stop() {
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  if (hub_) {
+    hub_->detach(slot_, this);
+    hub_ = nullptr;  // a second stop (the destructor) must not touch a dropped hub
+  }
+}
+
+void BreadCallInput::onVideo(lkc::VideoSample sample) {
+  Event ev;
+  ev.kind = Event::Kind::Video;
+  ev.bytes = std::move(sample.annexB);
+  ev.rtpTimestamp = sample.rtpTimestamp;
+  ev.receiveUs = sample.receiveUs;
+  push(std::move(ev));
+}
+
+void BreadCallInput::onAudio(lkc::AudioSample sample) {
+  Event ev;
+  ev.kind = Event::Kind::Audio;
+  ev.bytes = std::move(sample.opus);
+  ev.rtpTimestamp = sample.rtpTimestamp;
+  ev.receiveUs = sample.receiveUs;
+  push(std::move(ev));
+}
+
+void BreadCallInput::onState(SignalState state, std::optional<ErrorInfo> error) {
+  Event ev;
+  ev.kind = Event::Kind::State;
+  ev.state = state;
+  ev.error = std::move(error);
+  push(std::move(ev));
+}
+
+void BreadCallInput::onRoster(bool present) {
+  Event ev;
+  ev.kind = Event::Kind::Roster;
+  ev.present = present;
+  push(std::move(ev));
 }
 
 void BreadCallInput::push(Event ev) {
@@ -131,12 +177,6 @@ void BreadCallInput::setFailure(ErrorInfo err, bool terminal) {
 // from the worker thread). Emits Connecting then a terminal Offline for a bad
 // configuration and returns false.
 bool BreadCallInput::configOk() {
-#if !BC_WITH_LIVECALL
-  sink_->onState(SignalState::Connecting, std::nullopt);
-  sink_->onState(SignalState::Offline,
-                 ErrorInfo{"input-config", "BreadCall support is not built (BC_WITH_LIVECALL=0)"});
-  return false;
-#else
   if (slot_ < kMinSlot || slot_ > kMaxSlot) {
     sink_->onState(SignalState::Connecting, std::nullopt);
     sink_->onState(SignalState::Offline,
@@ -144,6 +184,13 @@ bool BreadCallInput::configOk() {
                              "no guest in slot " + std::to_string(slot_) + " (slots are 1..8)"});
     return false;
   }
+  if (hub_) return true;  // the hub owns the connection and reports its errors
+#if !BC_WITH_LIVECALL
+  sink_->onState(SignalState::Connecting, std::nullopt);
+  sink_->onState(SignalState::Offline,
+                 ErrorInfo{"input-config", "BreadCall support is not built (BC_WITH_LIVECALL=0)"});
+  return false;
+#else
   std::string why;
   if (!urlLooksValid(url_, why)) {
     sink_->onState(SignalState::Connecting, std::nullopt);
@@ -163,6 +210,10 @@ bool BreadCallInput::configOk() {
 
 void BreadCallInput::run() {
   if (!configOk()) return;
+  if (hub_) {
+    runHub();
+    return;
+  }
 #if BC_WITH_LIVECALL
   Backoff backoff;
   while (!stopping_) {
@@ -247,6 +298,65 @@ void BreadCallInput::run() {
   }
 #endif
   if (!stopping_) sink_->onState(SignalState::Offline, std::nullopt);
+}
+
+void BreadCallInput::runHub() {
+  while (!stopping_) {
+    Event ev;
+    {
+      std::unique_lock l(m_);
+      if (!cv_.wait_for(l, kPoll, [&] { return stopping_ || !queue_.empty(); })) continue;
+      if (stopping_) break;
+      ev = std::move(queue_.front());
+      queue_.pop_front();
+    }
+    try {
+      processHub(std::move(ev));
+    } catch (const std::exception& e) {
+      setFailure(ErrorInfo{"input-failed", e.what()}, false);
+    }
+    if (sessionDone_) {
+      // A decode failure or a lost media connection restarts the decoders; the
+      // hub keeps the room connection and delivers the next session's samples.
+      sink_->onState(SignalState::Offline, sessionError_);
+      sessionDone_ = false;
+      sessionError_.reset();
+      dec_.reset();
+      if (adec_) avcodec_flush_buffers(adec_);
+      if (swr_) swr_free(&swr_);
+      emittedLive_ = false;
+      videoDecodeFailures_ = 0;
+    }
+  }
+}
+
+void BreadCallInput::processHub(Event&& ev) {
+  switch (ev.kind) {
+    case Event::Kind::State:
+      if (ev.state == SignalState::Connecting) {
+        emittedLive_ = false;
+        sink_->onState(SignalState::Connecting, std::nullopt);
+      } else if (ev.state == SignalState::Offline) {
+        emittedLive_ = false;
+        sink_->onState(SignalState::Offline, ev.error);
+      }
+      break;
+    case Event::Kind::Roster:
+      if (!ev.present) {
+        emittedLive_ = false;
+        sink_->onState(SignalState::Offline,
+                       ErrorInfo{"breadcall-no-guest", "no guest in slot " + std::to_string(slot_)});
+      } else if (!emittedLive_) {
+        sink_->onState(SignalState::Connecting, std::nullopt);
+      }
+      break;
+    case Event::Kind::Video:
+      decodeVideo(std::move(ev));
+      break;
+    case Event::Kind::Audio:
+      decodeAudio(std::move(ev));
+      break;
+  }
 }
 
 void BreadCallInput::process(Event&& ev) {

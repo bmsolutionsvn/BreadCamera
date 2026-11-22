@@ -16,11 +16,13 @@ struct VideoSample {
   std::vector<uint8_t> annexB;
   uint32_t rtpTimestamp = 0;
   int64_t receiveUs = 0;
+  std::string identity;  // resolved publisher identity; empty if unresolved
 };
 struct AudioSample {
   std::vector<uint8_t> opus;
   uint32_t rtpTimestamp = 0;
   int64_t receiveUs = 0;
+  std::string identity;  // resolved publisher identity; empty if unresolved
 };
 
 // The shared LiveKit client (spec D1, §7): WebSocket signalling + one
@@ -57,6 +59,10 @@ class Client {
   void onVideo(std::function<void(VideoSample)> cb);
   void onAudio(std::function<void(AudioSample)> cb);
   void onState(std::function<void(SignalState, std::optional<ErrorInfo>)> cb);
+  // The full current set of remote identities, delivered on the worker after
+  // every join/ParticipantUpdate that changes it. Registering replays the last
+  // set (same rule as onState).
+  void onParticipants(std::function<void(std::vector<std::string>)> cb);
 
   // Deliver only this participant's media. Every received track is retained
   // (so one guest's track is never released to make room for another); with a

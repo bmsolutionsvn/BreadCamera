@@ -13,6 +13,7 @@
 
 #include "gpu/device.h"
 #include "gpu/texture_pool.h"
+#include "io/breadcall_hub.h"
 #include "io/input.h"
 
 struct AVCodecContext;
@@ -35,24 +36,36 @@ class GpuDecoder;
 // never called from inside an lkc callback, and the Client is only destroyed on
 // this worker (never from inside one of its own callbacks, which would deadlock
 // ~Client).
-class BreadCallInput final : public Input {
+class BreadCallInput final : public Input, public SlotListener {
  public:
   BreadCallInput(GpuDevice& gpu, TexturePool& pool, std::string url, std::string token, int slot);
+  // A slot of a room source: the hub runs the one room connection and hands this
+  // slot its guest's samples. The decode path is identical.
+  BreadCallInput(GpuDevice& gpu, TexturePool& pool, BreadCallHub& hub, int slot);
   ~BreadCallInput() override;
   void start(InputSink& sink) override;
   void stop() override;
 
+  // SlotListener: called on the hub's worker; each just enqueues.
+  void onVideo(lkc::VideoSample sample) override;
+  void onAudio(lkc::AudioSample sample) override;
+  void onState(SignalState state, std::optional<ErrorInfo> error) override;
+  void onRoster(bool present) override;
+
  private:
   struct Event {
-    enum class Kind { Video, Audio, State } kind = Kind::State;
+    enum class Kind { Video, Audio, State, Roster } kind = Kind::State;
     std::vector<uint8_t> bytes;  // H.264 Annex-B (Video) or one Opus packet (Audio)
     uint32_t rtpTimestamp = 0;
     int64_t receiveUs = 0;
     SignalState state = SignalState::Connecting;
     std::optional<ErrorInfo> error;
+    bool present = false;
   };
 
   void run();
+  void runHub();
+  void processHub(Event&& ev);
   void push(Event ev);
   bool configOk();
   void process(Event&& ev);
@@ -68,6 +81,7 @@ class BreadCallInput final : public Input {
   TexturePool& pool_;
   std::string url_;
   std::string token_;
+  BreadCallHub* hub_ = nullptr;
   int slot_;
 
   InputSink* sink_ = nullptr;

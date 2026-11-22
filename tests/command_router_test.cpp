@@ -1,8 +1,16 @@
 #include <doctest/doctest.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #include "core/utf8.h"
 #include "engine/command_router.h"
+#include "io/breadcall_hub.h"
+#include "support/fake_breadcall.h"
 
+using namespace std::chrono_literals;
 using nlohmann::json;
 
 namespace {
@@ -441,6 +449,174 @@ TEST_CASE("CommandRouter: breadcall input validates the room URL, token and slot
   CHECK(addCam(noUrl)["error"]["code"] == "invalid");
 
   CHECK(r.show().cameras.size() == 1);  // only the valid one was added
+}
+
+namespace {
+// Records show changes from the hub's roster thread; the fake hub needs no GPU.
+struct RoomFx : bc::CommandRouter::Effects {
+  std::mutex m;
+  std::condition_variable cv;
+  bc::Show last;
+  void showChanged(const bc::Show& s) override {
+    std::lock_guard l(m);
+    last = s;
+    cv.notify_all();
+  }
+  void subscribePreview(const bc::ClientId&, std::vector<std::string>, bc::PreviewSize) override {}
+  void requestKeyframe(const std::string&, bc::PreviewSize) override {}
+  json listMonitors() override { return json::array(); }
+  json listNdiSources() override { return json::array(); }
+  json listCaptureDevices() override { return json::array(); }
+  json listDeckLinkDevices() override { return json::array(); }
+  json listAjaDevices() override { return json::array(); }
+  json findChart(const std::string&) override { return json::object(); }
+  json calibrateColor(const std::string&, const std::string&, const bc::ChartQuad&) override { return json::object(); }
+  void forgetColor(const std::string&) override {}
+  void shutdown() override {}
+  size_t cameraCount() {
+    std::lock_guard l(m);
+    return last.cameras.size();
+  }
+  bc::Show show() {
+    std::lock_guard l(m);
+    return last;
+  }
+  bool waitCameras(size_t n, std::chrono::milliseconds t = std::chrono::milliseconds(3000)) {
+    std::unique_lock l(m);
+    return cv.wait_for(l, t, [&] { return last.cameras.size() >= n; });
+  }
+};
+
+const json kRoom = {{"server", "https://call.bmsolutions.vn"},
+                    {"room", "morning-x7"},
+                    {"key", "abcd-efgh"},
+                    {"name", "Studio"}};
+}  // namespace
+
+TEST_CASE("CommandRouter: a BreadCall roster imports only guest slots") {
+  bc::test::FakeRooms fr;
+  bc::BreadCallRooms rooms;
+  rooms.setExchange(fr.exchange());
+  rooms.setClientFactory(fr.factory());
+  rooms.setWait(fr.stopAfterFirstWait());
+  RoomFx fx;
+  bc::CommandRouter r({}, fx, &rooms);
+
+  auto add = call(r, {{"cmd", "addBreadCallRoom"}, {"args", kRoom}});
+  REQUIRE(add["ok"] == true);
+  REQUIRE(fr.room->waitReady(3000ms));
+
+  // The return feed and directors add nothing.
+  fr.room->pushParticipants({"node_agent", "director_x"});
+  std::this_thread::sleep_for(250ms);
+  CHECK(fx.cameraCount() == 0);
+
+  // Two guests become two cameras named after the room source and the slot.
+  fr.room->pushParticipants({"guest_3", "node_agent", "guest_1", "director_x"});
+  REQUIRE(fx.waitCameras(2));
+  std::this_thread::sleep_for(100ms);
+  auto s = fx.show();
+  REQUIRE(s.cameras.size() == 2);
+  std::vector<std::string> names;
+  for (auto& c : s.cameras) {
+    names.push_back(c.name);
+    CHECK(c.input.kind == "breadcall");
+    CHECK(c.input.params["roomSource"] == s.breadcallRooms[0].id);
+  }
+  const std::vector<std::string> want{"Studio · Guest 1", "Studio · Guest 3"};
+  CHECK(names == want);
+}
+
+TEST_CASE("CommandRouter: a guest change keeps the same slot camera") {
+  bc::test::FakeRooms fr;
+  bc::BreadCallRooms rooms;
+  rooms.setExchange(fr.exchange());
+  rooms.setClientFactory(fr.factory());
+  rooms.setWait(fr.stopAfterFirstWait());
+  RoomFx fx;
+  bc::CommandRouter r({}, fx, &rooms);
+  REQUIRE(call(r, {{"cmd", "addBreadCallRoom"}, {"args", kRoom}})["ok"] == true);
+  REQUIRE(fr.room->waitReady(3000ms));
+
+  fr.room->pushParticipants({"guest_1"});
+  REQUIRE(fx.waitCameras(1));
+  const auto id = fx.show().cameras[0].id;
+  fr.room->pushParticipants({});
+  std::this_thread::sleep_for(150ms);
+  REQUIRE(fx.cameraCount() == 1);
+  fr.room->pushParticipants({"guest_1"});
+  std::this_thread::sleep_for(150ms);
+  REQUIRE(fx.cameraCount() == 1);
+  CHECK(fx.show().cameras[0].id == id);
+}
+
+TEST_CASE("CommandRouter: removeBreadCallRoom while live returns promptly") {
+  bc::test::FakeRooms fr;
+  bc::BreadCallRooms rooms;
+  rooms.setExchange(fr.exchange());
+  rooms.setClientFactory(fr.factory());
+  rooms.setWait(fr.stopAfterFirstWait());
+  RoomFx fx;
+  bc::CommandRouter r({}, fx, &rooms);
+  REQUIRE(call(r, {{"cmd", "addBreadCallRoom"}, {"args", kRoom}})["ok"] == true);
+  REQUIRE(fr.room->waitReady(3000ms));
+  fr.room->pushParticipants({"guest_1"});
+  REQUIRE(fx.waitCameras(1));
+
+  // A live listener on the room's slot (the camera's input would hold this).
+  auto src = r.show().breadcallRooms[0];
+  bc::test::RecordingSlot slot;
+  rooms.hubFor(src).attach(1, &slot);
+  bc::lkc::VideoSample v;
+  v.identity = "guest_1";
+  fr.room->pushVideo(v);
+  REQUIRE(slot.waitFor([&] { return slot.videoCount() == 1; }, 2000ms));
+
+  const auto t0 = std::chrono::steady_clock::now();
+  auto removed = call(r, {{"cmd", "removeBreadCallRoom"}, {"args", {{"id", src.id}}}});
+  const auto took = std::chrono::steady_clock::now() - t0;
+  REQUIRE(removed["ok"] == true);
+  CHECK(took < 2000ms);
+  CHECK(r.show().breadcallRooms.empty());
+  CHECK(r.show().cameras.empty());
+}
+
+TEST_CASE("CommandRouter: addBreadCallRoom with a wrong key stores nothing") {
+  bc::test::FakeRooms fr;
+  bc::AccessResult wrong;
+  wrong.error = bc::ErrorInfo{"breadcall-key", "Wrong room ID or key. Check them in BreadCall room settings."};
+  wrong.terminal = true;
+  fr.nextResult = wrong;
+  bc::BreadCallRooms rooms;
+  rooms.setExchange(fr.exchange());
+  rooms.setClientFactory(fr.factory());
+  rooms.setWait(fr.stopAfterFirstWait());
+  RoomFx fx;
+  bc::CommandRouter r({}, fx, &rooms);
+  auto res = call(r, {{"cmd", "addBreadCallRoom"}, {"args", kRoom}});
+  CHECK(res["ok"] == false);
+  CHECK(res["error"]["code"] == "breadcall-key");
+  CHECK(res["error"]["message"] == "Wrong room ID or key. Check them in BreadCall room settings.");
+  CHECK(r.show().breadcallRooms.empty());
+  CHECK(fx.cameraCount() == 0);
+}
+
+TEST_CASE("CommandRouter: addBreadCallRoom stores a room when BreadCall is unreachable") {
+  // Unreachable is retryable (the hub keeps trying with its backoff); only a
+  // wrong key or the rate limit refuses the add.
+  bc::test::FakeRooms fr;
+  bc::AccessResult down;
+  down.error = bc::ErrorInfo{"breadcall-unreachable", "BreadCall could not be reached"};
+  fr.nextResult = down;
+  bc::BreadCallRooms rooms;
+  rooms.setExchange(fr.exchange());
+  rooms.setClientFactory(fr.factory());
+  rooms.setWait(fr.stopAfterFirstWait());
+  RoomFx fx;
+  bc::CommandRouter r({}, fx, &rooms);
+  auto res = call(r, {{"cmd", "addBreadCallRoom"}, {"args", kRoom}});
+  CHECK(res["ok"] == true);
+  CHECK(r.show().breadcallRooms.size() == 1);
 }
 
 TEST_CASE("CommandRouter: SDI and virtual camera outputs ignore a size but refuse half rate") {

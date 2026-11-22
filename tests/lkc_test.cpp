@@ -11,6 +11,7 @@
 #include <string>
 
 #include "io/lkc/lkc.h"
+#include "io/lkc/roster.h"
 #include "support/requires.h"
 
 namespace {
@@ -59,6 +60,20 @@ struct StateWatch {
 };
 }  // namespace
 
+TEST_CASE("lkc::Roster tracks joins, updates and leaves") {
+  bc::lkc::Roster r;
+  CHECK(r.update("guest_1", 1));
+  CHECK(r.update("guest_2", 2));
+  CHECK_FALSE(r.update("guest_1", 2));  // a state change is not a roster change
+  CHECK(r.identities() == std::vector<std::string>{"guest_1", "guest_2"});
+  CHECK(r.update("guest_1", 3));  // DISCONNECTED removes
+  CHECK(r.identities() == std::vector<std::string>{"guest_2"});
+  CHECK_FALSE(r.update("guest_9", 3));  // leaving while absent changes nothing
+  CHECK_FALSE(r.update("", 1));
+  r.clear();
+  CHECK(r.identities().empty());
+}
+
 TEST_CASE("lkc::Client reports a config error for a bad token") {
   bc::lkc::Client client("ws://127.0.0.1:7880", "not-a-jwt");
   StateWatch w;
@@ -106,10 +121,12 @@ TEST_CASE("lkc::Client joins, subscribes and receives a video frame"
   std::condition_variable fcv;
   bool gotVideo = false;
   size_t videoBytes = 0;
+  std::string videoIdentity;
   client.onVideo([&](bc::lkc::VideoSample s) {
     std::lock_guard lk(fm);
     gotVideo = true;
     videoBytes = s.annexB.size();
+    videoIdentity = s.identity;
     fcv.notify_all();
   });
   REQUIRE(w.waitSettled(20000));
@@ -126,5 +143,6 @@ TEST_CASE("lkc::Client joins, subscribes and receives a video frame"
     const bool got = fcv.wait_for(lk, std::chrono::seconds(15), [&] { return gotVideo; });
     CHECK(got);
     CHECK(videoBytes > 0);
+    if (!identity.empty()) CHECK(videoIdentity == identity);
   }
 }

@@ -1,5 +1,8 @@
 #include "io/lkc/lkc.h"
 
+#include "io/lkc/h264_depacketizer.h"
+#include "io/lkc/roster.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -209,10 +212,11 @@ SessionDescription parseSessionDescription(const uint8_t* d, size_t n) {
   return sd;
 }
 
-// ParticipantInfo { string sid=1; string identity=2; repeated TrackInfo tracks=4 }
+// ParticipantInfo { string sid=1; string identity=2; State state=3; repeated TrackInfo tracks=4 }
 // TrackInfo { string sid=1; enum type=2; string mime_type=11; string mid=12 }
 struct ParticipantRef {
   std::string identity;
+  int state = -1;  // -1: field absent (a full snapshot implies present)
   std::vector<std::pair<std::string, std::string>> tracks;  // (sid, mid)
 };
 ParticipantRef parseParticipant(const uint8_t* d, size_t n) {
@@ -222,6 +226,8 @@ ParticipantRef parseParticipant(const uint8_t* d, size_t n) {
   while (next(r, f)) {
     if (f.wire == 2 && f.num == 2) {
       p.identity = asStr(f);
+    } else if (f.wire == 0 && f.num == 3) {
+      p.state = static_cast<int>(f.v);
     } else if (f.wire == 2 && f.num == 4) {  // TrackInfo
       std::string sid, mid;
       Reader tr{f.data, f.data + f.len};
@@ -366,9 +372,13 @@ struct Client::Impl {
   std::function<void(VideoSample)> onVideo_;
   std::function<void(AudioSample)> onAudio_;
   std::function<void(SignalState, std::optional<ErrorInfo>)> onState_;
+  std::function<void(std::vector<std::string>)> onParticipants_;
   SignalState state_ = SignalState::Connecting;
   std::optional<ErrorInfo> lastErr_;
   bool haveState_ = false;
+  std::vector<std::string> participantList_;
+  bool haveParticipants_ = false;
+  Roster roster_;  // worker thread only
 
   std::string wantIdentity_;
 
@@ -424,6 +434,35 @@ struct Client::Impl {
     if (call) call(s, e);  // replay the last state so registration never races
   }
 
+  void setParticipants(std::function<void(std::vector<std::string>)> cb) {
+    std::function<void(std::vector<std::string>)> call;
+    std::vector<std::string> list;
+    {
+      std::lock_guard lk(m_);
+      onParticipants_ = std::move(cb);
+      if (haveParticipants_ && onParticipants_) {
+        call = onParticipants_;
+        list = participantList_;
+      }
+    }
+    if (call) call(std::move(list));  // replay the last set, like setState
+  }
+
+  // Called on the worker after the roster changed (JoinResponse or a
+  // ParticipantUpdate). The set is copied under the mutex, delivered outside it.
+  void emitParticipants() {
+    std::function<void(std::vector<std::string>)> cb;
+    std::vector<std::string> list;
+    {
+      std::lock_guard lk(m_);
+      participantList_ = roster_.identities();
+      haveParticipants_ = true;
+      cb = onParticipants_;
+      list = participantList_;
+    }
+    if (cb) cb(std::move(list));
+  }
+
   void workerMain() {
     if (!tokenLooksValid(token_)) {
       emitState(SignalState::Offline,
@@ -460,7 +499,7 @@ struct Client::Impl {
   std::map<std::string, MediaSection> midMedia_;
   std::map<std::string, std::string> midIdentity_;
   std::map<std::string, std::string> trackIdentity_;  // TrackInfo.sid -> participant
-  std::vector<uint8_t> fu_;
+  H264Depacketizer h264_;
   int pingIntervalMs_ = 5000;
   bool joined_ = false;
   std::chrono::steady_clock::time_point nextPing_;
@@ -623,12 +662,18 @@ struct Client::Impl {
       switch (f.num) {
         case 1: {  // JoinResponse
           joined_ = true;
+          roster_.clear();
           Reader jr{f.data, f.data + f.len};
           Field jf;
           while (next(jr, jf)) {
             if (jf.wire == 0 && jf.num == 11) pingIntervalMs_ = static_cast<int>(jf.v) * 1000;
-            else if (jf.wire == 2 && jf.num == 3) rememberParticipant(parseParticipant(jf.data, jf.len));
+            else if (jf.wire == 2 && jf.num == 3) {
+              auto p = parseParticipant(jf.data, jf.len);
+              rememberParticipant(p);
+              roster_.update(p.identity, p.state);
+            }
           }
+          emitParticipants();
           emitState(SignalState::Connecting, std::nullopt);
           break;
         }
@@ -682,10 +727,17 @@ struct Client::Impl {
           break;
         }
         case 5: {  // ParticipantUpdate (incremental: repeated ParticipantInfo = 1)
+          bool changed = false;
           Reader pr{f.data, f.data + f.len};
           Field pf;
-          while (next(pr, pf))
-            if (pf.wire == 2 && pf.num == 1) rememberParticipant(parseParticipant(pf.data, pf.len));
+          while (next(pr, pf)) {
+            if (pf.wire == 2 && pf.num == 1) {
+              auto p = parseParticipant(pf.data, pf.len);
+              rememberParticipant(p);
+              changed = roster_.update(p.identity, p.state) || changed;
+            }
+          }
+          if (changed) emitParticipants();
           break;
         }
         case 8: {  // LeaveRequest { can_reconnect=1; DisconnectReason reason=2; Action action=3 }
@@ -737,6 +789,7 @@ struct Client::Impl {
     if (!wanted(mid)) return;
     auto sit = midMedia_.find(mid);
     if (sit == midMedia_.end()) return;
+    const std::string identity = resolveIdentity(mid);
     const MediaSection& sec = sit->second;
     if (bytes.size() < 12) return;
     const uint8_t* p = reinterpret_cast<const uint8_t*>(bytes.data());
@@ -759,6 +812,7 @@ struct Client::Impl {
       s.opus.assign(p + off, p + bytes.size());
       s.rtpTimestamp = rtpTs;
       s.receiveUs = nowUs();
+      s.identity = identity;
       std::function<void(AudioSample)> cb;
       {
         std::lock_guard lk(m_);
@@ -768,14 +822,15 @@ struct Client::Impl {
       return;
     }
     if (sec.kind != "video" || sec.h264.count(pt) == 0) return;
-    depacketizeH264(p + off, bytes.size() - off, rtpTs);
+    depacketizeH264(mid, p + off, bytes.size() - off, rtpTs, identity);
   }
 
-  void deliverVideo(std::vector<uint8_t> annexB, uint32_t rtpTs) {
+  void deliverVideo(std::vector<uint8_t> annexB, uint32_t rtpTs, std::string identity) {
     VideoSample s;
     s.annexB = std::move(annexB);
     s.rtpTimestamp = rtpTs;
     s.receiveUs = nowUs();
+    s.identity = std::move(identity);
     std::function<void(VideoSample)> cb;
     {
       std::lock_guard lk(m_);
@@ -784,41 +839,10 @@ struct Client::Impl {
     if (cb) cb(std::move(s));
   }
 
-  void depacketizeH264(const uint8_t* pay, size_t len, uint32_t rtpTs) {
-    if (len < 1) return;
-    const int nal = pay[0] & 0x1f;
-    if (nal >= 1 && nal <= 23) {  // single NAL unit
-      std::vector<uint8_t> au{0, 0, 0, 1};
-      au.insert(au.end(), pay, pay + len);
-      deliverVideo(std::move(au), rtpTs);
-    } else if (nal == 24) {  // STAP-A
-      std::vector<uint8_t> au;
-      size_t i = 1;
-      while (i + 2 <= len) {
-        const size_t nalLen = (pay[i] << 8) | pay[i + 1];
-        i += 2;
-        if (i + nalLen > len) break;
-        au.insert(au.end(), {0, 0, 0, 1});
-        au.insert(au.end(), pay + i, pay + i + nalLen);
-        i += nalLen;
-      }
-      if (!au.empty()) deliverVideo(std::move(au), rtpTs);
-    } else if (nal == 28) {  // FU-A
-      if (len < 2) return;
-      const bool start = pay[1] & 0x80;
-      const bool end = pay[1] & 0x40;
-      const uint8_t type = pay[1] & 0x1f;
-      if (start) {
-        fu_ = {0, 0, 0, 1};
-        fu_.push_back(static_cast<uint8_t>((pay[0] & 0xe0) | type));
-      }
-      fu_.insert(fu_.end(), pay + 2, pay + len);
-      if (end && !fu_.empty()) {
-        std::vector<uint8_t> au = std::move(fu_);
-        fu_.clear();
-        deliverVideo(std::move(au), rtpTs);
-      }
-    }
+  void depacketizeH264(const std::string& mid, const uint8_t* pay, size_t len, uint32_t rtpTs,
+                       const std::string& identity) {
+    auto au = h264_.feed(mid, pay, len);
+    if (!au.empty()) deliverVideo(std::move(au), rtpTs, identity);
   }
 
   void teardown() {
@@ -865,5 +889,8 @@ void Client::onState(std::function<void(SignalState, std::optional<ErrorInfo>)> 
 void Client::subscribe(std::string participantIdentity) {
   std::lock_guard lk(impl_->m_);
   impl_->wantIdentity_ = std::move(participantIdentity);
+}
+void Client::onParticipants(std::function<void(std::vector<std::string>)> cb) {
+  impl_->setParticipants(std::move(cb));
 }
 }  // namespace bc::lkc

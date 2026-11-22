@@ -7,7 +7,17 @@ import { Icon } from '../components/Icon';
 import { Modal } from '../components/Modal';
 import { Prop } from '../components/Prop';
 
+import { ConfirmDialog } from './ConfirmDialog';
+
 const chars = (s: string) => [...s].length;
+
+// The BreadCamera link BreadCall copies from its room settings:
+// https://call.bmsolutions.vn/room/morning-x7#receiver=abcd-efgh
+function parseBreadCallLink(text: string): { server: string; room: string; key: string } | null {
+  const m = /^(https?:\/\/[^/]+)\/room\/([^/?#]+)#receiver=([^&\s]+)$/i.exec(text.trim());
+  if (!m) return null;
+  return { server: m[1], room: decodeURIComponent(m[2]), key: decodeURIComponent(m[3]) };
+}
 
 type Kind = 'srt' | 'ndi' | 'omt' | 'uvc' | 'decklink' | 'aja' | 'breadcall';
 
@@ -46,9 +56,11 @@ export function AddCameraDialog({ client, onClose }: { client: EngineClient; onC
   const [ajaDevices, setAjaDevices] = useState<AjaDevice[]>([]);
   const [ajaDevice, setAjaDevice] = useState('');
   const [ajaChannel, setAjaChannel] = useState(1);
-  const [roomUrl, setRoomUrl] = useState('');
-  const [token, setToken] = useState('');
-  const [slot, setSlot] = useState(1);
+  const [room, setRoom] = useState('');
+  const [key, setKey] = useState('');
+  const [server, setServer] = useState('https://call.bmsolutions.vn');
+  const [keyEdit, setKeyEdit] = useState<null | { id: string; key: string }>(null);
+  const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [serverError, setServerError] = useState('');
   const snap = useEngine(client);
   const usedBy = new Map<string, string>();
@@ -73,7 +85,14 @@ export function AddCameraDialog({ client, onClose }: { client: EngineClient; onC
 
   const portNum = Number(port);
   const errors = {
-    name: chars(name.trim()) < 1 || chars(name) > 80 ? 'Name must be 1 to 80 characters' : '',
+    name:
+      kind === 'breadcall'
+        ? chars(name) > 80
+          ? 'Name must be 1 to 80 characters'
+          : ''
+        : chars(name.trim()) < 1 || chars(name) > 80
+          ? 'Name must be 1 to 80 characters'
+          : '',
     port: kind === 'srt' && !url && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) ? 'Port is a number from 1 to 65535' : '',
     passphrase: kind === 'srt' && passphrase && (passphrase.length < 10 || passphrase.length > 79) ? 'Passphrase is empty or 10 to 79 characters' : '',
     host: kind === 'srt' && mode === 'caller' && !url && !host ? 'Caller mode needs a host or a URL' : '',
@@ -82,10 +101,37 @@ export function AddCameraDialog({ client, onClose }: { client: EngineClient; onC
     device: kind === 'uvc' && !device ? 'Choose a device' : '',
     decklinkDevice: kind === 'decklink' && !decklinkDevice ? 'Choose a card' : '',
     aja: kind === 'aja' && !ajaDevice ? 'Choose a card' : '',
-    breadcallUrl: kind === 'breadcall' && (roomUrl.trim().length < 1 || roomUrl.length > 512) ? 'Room URL is 1 to 512 characters' : '',
-    breadcallToken: kind === 'breadcall' && (token.trim().length < 1 || token.length > 2048) ? 'Token is 1 to 2048 characters' : '',
+    breadcallRoom: kind === 'breadcall' && (room.trim().length < 1 || chars(room) > 200) ? 'Room ID is 1 to 200 characters' : '',
+    breadcallKey: kind === 'breadcall' && (key.length < 1 || key.length > 64) ? 'Key is 1 to 64 characters' : '',
+    breadcallServer:
+      kind === 'breadcall' && (server.length < 1 || server.length > 512 || !/^https?:\/\//.test(server))
+        ? 'Server must start with https:// or http://'
+        : '',
   };
   const valid = Object.values(errors).every((e) => !e);
+
+  function roomChanged(value: string) {
+    const link = parseBreadCallLink(value);
+    if (link) {
+      setRoom(link.room);
+      setKey(link.key);
+      setServer(link.server);
+    } else {
+      setRoom(value);
+    }
+  }
+
+  async function changeKey(id: string) {
+    const next = keyEdit?.key.trim() ?? '';
+    if (!next) return;
+    try {
+      await client.request('updateBreadCallRoom', { id, key: next });
+      setKeyEdit(null);
+      setServerError('');
+    } catch (e) {
+      setServerError(e instanceof Error ? e.message : String(e));
+    }
+  }
 
   function srtParams() {
     const params: Record<string, unknown> = { mode, latencyMs: Number(latency) || 120 };
@@ -100,6 +146,20 @@ export function AddCameraDialog({ client, onClose }: { client: EngineClient; onC
   }
 
   async function submit() {
+    if (kind === 'breadcall') {
+      try {
+        await client.request('addBreadCallRoom', {
+          server: server.trim(),
+          room: room.trim(),
+          key: key.trim(),
+          name: name.trim() || room.trim(),
+        });
+        onClose();
+      } catch (e) {
+        setServerError(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
     const input =
       kind === 'ndi'
         ? { kind: 'ndi', params: { source: ndiSource, hx: ndiHx } }
@@ -111,9 +171,7 @@ export function AddCameraDialog({ client, onClose }: { client: EngineClient; onC
             ? { kind: 'decklink', params: { device: Number(decklinkDevice) } }
             : kind === 'aja'
               ? { kind: 'aja', params: { device: Number(ajaDevice), channel: ajaChannel } }
-              : kind === 'breadcall'
-                ? { kind: 'breadcall', params: { url: roomUrl.trim(), token: token.trim(), slot } }
-                : { kind: 'srt', params: srtParams() };
+              : { kind: 'srt', params: srtParams() };
     try {
       await client.request('addCamera', { name: name.trim(), input });
       onClose();
@@ -278,23 +336,54 @@ export function AddCameraDialog({ client, onClose }: { client: EngineClient; onC
       )}
       {kind === 'breadcall' && (
         <>
-          <Prop label="Room URL" hint={errors.breadcallUrl || 'The LiveKit room URL from BreadCall.'}>
-            {(id) => <input id={id} className="ctl mono" value={roomUrl} placeholder="wss://…" onChange={(e) => setRoomUrl(e.target.value)} />}
+          <Prop label="Room ID" hint={errors.breadcallRoom || 'The room ID, or paste the BreadCamera link from BreadCall.'}>
+            {(id) => <input id={id} className="ctl mono" value={room} onChange={(e) => roomChanged(e.target.value)} />}
           </Prop>
-          <Prop label="Token" hint={errors.breadcallToken || 'The receiver token BreadCall minted for this slot.'}>
-            {(id) => <input id={id} className="ctl mono" value={token} onChange={(e) => setToken(e.target.value)} />}
+          <Prop label="Key" hint={errors.breadcallKey || 'The receiver key from the room settings.'}>
+            {(id) => <input id={id} className="ctl mono" type="password" value={key} onChange={(e) => setKey(e.target.value)} />}
           </Prop>
-          <Prop label="Slot" hint="The guest slot this camera subscribes to.">
-            {(id) => (
-              <select id={id} className="ctl" value={slot} onChange={(e) => setSlot(Number(e.target.value))}>
-                {[1, 2, 3, 4, 5, 6, 7, 8].map((s) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            )}
-          </Prop>
+          <details className="adv">
+            <summary>Advanced</summary>
+            <Prop label="Server" hint={errors.breadcallServer}>
+              {(id) => <input id={id} className="ctl mono" value={server} onChange={(e) => setServer(e.target.value)} />}
+            </Prop>
+          </details>
+          <p className="note">Every guest in the room appears as its own camera. The return feed is never imported.</p>
+          {(snap.show?.breadcallRooms ?? []).length > 0 && (
+            <div className="src-list">
+              <div className="k">BreadCall rooms</div>
+              {(snap.show?.breadcallRooms ?? []).map((r) => (
+                <div className="orow" key={r.id}>
+                  <div className="o-main">
+                    <div className="n">{r.name}</div>
+                    <div className="m">
+                      {r.room} · {r.server}
+                    </div>
+                  </div>
+                  {keyEdit?.id === r.id ? (
+                    <>
+                      <input
+                        className="ctl mono"
+                        aria-label="New key"
+                        value={keyEdit.key}
+                        onChange={(e) => setKeyEdit({ id: r.id, key: e.target.value })}
+                      />
+                      <button className="btn" onClick={() => changeKey(r.id)}>
+                        Save key
+                      </button>
+                    </>
+                  ) : (
+                    <button className="btn" onClick={() => setKeyEdit({ id: r.id, key: '' })}>
+                      Change key
+                    </button>
+                  )}
+                  <button className="btn ghost-danger" onClick={() => setConfirmRemove(r.id)}>
+                    Remove room…
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </>
       )}
       {kind === 'srt' && (
@@ -318,6 +407,18 @@ export function AddCameraDialog({ client, onClose }: { client: EngineClient; onC
           <Prop label="Passphrase" hint={errors.passphrase || 'Optional, stored encrypted.'}>{(id) => <input id={id} className="ctl" type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} />}</Prop>
           <Prop label="Stream ID">{(id) => <input id={id} className="ctl mono" value={streamId} onChange={(e) => setStreamId(e.target.value)} />}</Prop>
         </>
+      )}
+      {confirmRemove && (
+        <ConfirmDialog
+          title="Remove room?"
+          body="Removes the room and its guest cameras."
+          confirm="Remove room"
+          onCancel={() => setConfirmRemove(null)}
+          onConfirm={async () => {
+            await client.request('removeBreadCallRoom', { id: confirmRemove }).catch(() => {});
+            setConfirmRemove(null);
+          }}
+        />
       )}
     </Modal>
   );
